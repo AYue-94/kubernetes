@@ -1,0 +1,33 @@
+# kind cluster for local component debugging
+# See local-debug/README.md
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+name: k8s-debug
+nodes:
+- role: control-plane
+  image: swr.cn-north-4.myhuaweicloud.com/ddn-k8s/docker.io/kindest/node:v1.36.1-linuxarm64
+  # Allow scheduling workloads on the control-plane (no NoSchedule taint).
+  kubeadmConfigPatches:
+  - |
+    kind: InitConfiguration
+    nodeRegistration:
+      taints: []
+  # Delve for kube-apiserver remote debug (see local-debug/apiserver/README.md).
+  extraPortMappings:
+  - containerPort: 56269
+    hostPort: 56269
+    listenAddress: "127.0.0.1"
+    protocol: TCP
+- role: worker
+  image: swr.cn-north-4.myhuaweicloud.com/ddn-k8s/docker.io/kindest/node:v1.36.1-linuxarm64
+  extraPortMappings:
+  # Delve for kubelet (see local-debug/kubelet/README.md).
+  - containerPort: 56268
+    hostPort: 56268
+    listenAddress: "127.0.0.1"
+    protocol: TCP
+  # Delve for kube-proxy (see local-debug/kube-proxy/README.md).
+  - containerPort: 56270
+    hostPort: 56270
+    listenAddress: "127.0.0.1"
+    protocol: TCP

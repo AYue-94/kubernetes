@@ -946,6 +946,7 @@ func (f *frameworkImpl) RunPreFilterPlugins(ctx context.Context, state fwk.Cycle
 		}
 		r, s := f.runPreFilterPlugin(ctx, pl, state, pod, nodes)
 		if s.IsSkip() {
+			// 不执行这个插件的Filter阶段
 			skipPlugins.Insert(pl.Name())
 			continue
 		}
@@ -1400,6 +1401,7 @@ func (f *frameworkImpl) RunScorePlugins(ctx context.Context, state fwk.CycleStat
 			return
 		}
 		nodeScoreList := pluginToNodeScores[pl.Name()]
+		// 每个Score插件的归一化打分-NormalizeScore
 		status := f.runScoreExtension(ctx, pl, state, pod, nodeScoreList)
 		if !status.IsSuccess() {
 			err := fmt.Errorf("plugin %q failed with: %w", pl.Name(), status.AsError())
@@ -1651,6 +1653,8 @@ func (f *frameworkImpl) RunPreBindPlugins(ctx context.Context, state fwk.CycleSt
 		return nil
 	}
 
+	// 按照RunPreBindPreFlights记录的parallelPlugins和skippedPlugins
+	// 将preBindPlugins分成多个组，每个组内的插件可以并行执行
 	pluginGroups := f.getPreBindPluginGroups(state, skippedPlugins, parallelPlugins)
 	for _, plugins := range pluginGroups {
 		// If there is just a single plugin in the group, running it in a separate goroutine

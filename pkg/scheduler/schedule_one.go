@@ -180,15 +180,21 @@ func (sched *Scheduler) schedulingCycle(
 	start time.Time,
 	podsToActivate *framework.PodsToActivate,
 ) (ScheduleResult, *framework.QueuedPodInfo, *fwk.Status) {
+	// 1. 更新内存 node列表 快照nodeInfoSnapshot，后面用这个快照来算调度
 	if err := sched.Cache.UpdateSnapshot(klog.FromContext(ctx), sched.nodeInfoSnapshot); err != nil {
 		return ScheduleResult{nominatingInfo: clearNominatedNode}, podInfo, fwk.AsStatus(err)
 	}
 
+	// 2. 计算pod调度到哪个node上(Filter -> Score)
 	scheduleResult, status := sched.schedulingAlgorithm(ctx, state, schedFramework, podInfo, start)
 	if !status.IsSuccess() {
 		return scheduleResult, podInfo, status
 	}
 
+	// 3.
+	// assume-更新cache里的pod.Spec.NodeName
+	// reserve - ReservePlugin --- 更新插件自己的状态
+	// permit - PermitPlugin --- 可 批准 / 拒绝 / 等待（带超时），全部批准才进入绑定
 	assumedPodInfo, status := sched.prepareForBindingCycle(ctx, state, schedFramework, podInfo, podsToActivate, scheduleResult)
 	if !status.IsSuccess() {
 		return ScheduleResult{nominatingInfo: clearNominatedNode}, assumedPodInfo, status
@@ -207,18 +213,23 @@ func (sched *Scheduler) prepareForBindingCycle(
 	podsToActivate *framework.PodsToActivate,
 	scheduleResult ScheduleResult,
 ) (*framework.QueuedPodInfo, *fwk.Status) {
+	// 1.
+	// assume: 更新内存cache里pod.Spec.NodeName = scheduleResult.SuggestedHost
+	// reserve: ReservePlugin
 	assumedPodInfo, status := sched.assumeAndReserve(ctx, state, schedFramework, podInfo, scheduleResult)
 	if !status.IsSuccess() {
 		return assumedPodInfo, status
 	}
 	assumedPod := assumedPodInfo.Pod
 
+	// 2. PermitPlugin 返回是否需要等待 等待多长时间
 	// Run "permit" plugins.
 	pluginsWaitTime, runPermitStatus := schedFramework.RunPermitPlugins(ctx, state, assumedPod, scheduleResult.SuggestedHost)
 	if runPermitStatus.IsWait() {
 		schedFramework.AddWaitingPod(assumedPod, pluginsWaitTime)
 	} else if !runPermitStatus.IsSuccess() {
 		// trigger un-reserve plugins to clean up state associated with the reserved Pod
+		// 回滚第一步的assumeAndReserve
 		err := sched.unreserveAndForget(ctx, state, schedFramework, assumedPodInfo, scheduleResult.SuggestedHost)
 		if err != nil {
 			utilruntime.HandleErrorWithContext(ctx, err, "ForgetPod failed")
@@ -406,6 +417,7 @@ func (sched *Scheduler) bindingCycle(
 
 	assumedPod := assumedPodInfo.Pod
 
+	// 1. PreBindPreFlight
 	var preFlightStatus *fwk.Status
 	if sched.nominatedNodeNameForExpectationEnabled {
 		preFlightStatus = schedFramework.RunPreBindPreFlights(ctx, state, assumedPod, scheduleResult.SuggestedHost)
@@ -427,6 +439,7 @@ func (sched *Scheduler) bindingCycle(
 		}
 	}
 
+	// 2. 等Permit插件放行
 	// Run "permit" plugins.
 	if status := schedFramework.WaitOnPermit(ctx, assumedPod); !status.IsSuccess() {
 		if status.IsRejected() {
@@ -461,6 +474,8 @@ func (sched *Scheduler) bindingCycle(
 		schedFramework.AddPodInPreBind(assumedPod.UID, podInPreBindCancel)
 	}
 	// Run "prebind" plugins.
+
+	// 3. PreBind --- pvc pv
 	if status := schedFramework.RunPreBindPlugins(ctx, state, assumedPod, scheduleResult.SuggestedHost); !status.IsSuccess() {
 		return status
 	}
@@ -473,6 +488,8 @@ func (sched *Scheduler) bindingCycle(
 	}
 
 	// Run "bind" plugins.
+
+	// 4. DefaultBinder调用apiserver pod/binding 设置pod.spec.NodeName=
 	if status := sched.bind(ctx, schedFramework, assumedPod, scheduleResult.SuggestedHost, state); !status.IsSuccess() {
 		return status
 	}
@@ -490,6 +507,7 @@ func (sched *Scheduler) bindingCycle(
 		metrics.PodScheduledAfterFlush.Inc()
 	}
 	// Run "postbind" plugins.
+	// 5. PostBind 无内置实现
 	schedFramework.RunPostBindPlugins(ctx, state, assumedPod, scheduleResult.SuggestedHost)
 
 	// At the end of a successful binding cycle, move up Pods if needed.

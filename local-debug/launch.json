@@ -1,0 +1,105 @@
+{
+    "version": "0.2.0",
+    "configurations": [
+      {
+        "name": "Debug kube-scheduler (kind k8s-debug)",
+        "type": "go",
+        "request": "launch",
+        "mode": "debug",
+        "program": "${workspaceFolder}/cmd/kube-scheduler",
+        "cwd": "${workspaceFolder}",
+        "args": [
+          "--kubeconfig=${workspaceFolder}/local-debug/k8s-debug.kubeconfig",
+          "--authentication-kubeconfig=${workspaceFolder}/local-debug/k8s-debug.kubeconfig",
+          "--authorization-kubeconfig=${workspaceFolder}/local-debug/k8s-debug.kubeconfig",
+          "--leader-elect=false",
+          "-v=4"
+        ],
+        "env": {
+          "KUBECONFIG": "${workspaceFolder}/local-debug/k8s-debug.kubeconfig"
+        }
+      },
+      {
+        "name": "Debug kube-controller-manager (kind k8s-debug)",
+        "type": "go",
+        "request": "launch",
+        "mode": "debug",
+        "program": "${workspaceFolder}/cmd/kube-controller-manager",
+        "cwd": "${workspaceFolder}",
+        "args": [
+          "--kubeconfig=${workspaceFolder}/local-debug/k8s-debug.kubeconfig",
+          "--authentication-kubeconfig=${workspaceFolder}/local-debug/k8s-debug.kubeconfig",
+          "--authorization-kubeconfig=${workspaceFolder}/local-debug/k8s-debug.kubeconfig",
+          "--leader-elect=false",
+          "--use-service-account-credentials=false",
+          "--controllers=*,bootstrapsigner,tokencleaner",
+          "--cluster-name=k8s-debug",
+          "--allocate-node-cidrs=true",
+          "--cluster-cidr=10.244.0.0/16",
+          "--service-cluster-ip-range=10.96.0.0/16",
+          "--cluster-signing-cert-file=${workspaceFolder}/local-debug/controller-manager/pki/ca.crt",
+          "--cluster-signing-key-file=${workspaceFolder}/local-debug/controller-manager/pki/ca.key",
+          "--root-ca-file=${workspaceFolder}/local-debug/controller-manager/pki/ca.crt",
+          "--client-ca-file=${workspaceFolder}/local-debug/controller-manager/pki/ca.crt",
+          "--service-account-private-key-file=${workspaceFolder}/local-debug/controller-manager/pki/sa.key",
+          "--requestheader-client-ca-file=${workspaceFolder}/local-debug/controller-manager/pki/front-proxy-ca.crt",
+          "-v=4"
+        ],
+        "env": {
+          "KUBECONFIG": "${workspaceFolder}/local-debug/k8s-debug.kubeconfig"
+        }
+      },
+      {
+        "name": "Attach kubelet (kind k8s-debug-worker)",
+        "type": "go",
+        "request": "attach",
+        "mode": "remote",
+        "debugAdapter": "dlv-dap",
+        "host": "127.0.0.1",
+        "port": 56268,
+        "showLog": true,
+        "trace": "verbose",
+        "substitutePath": [
+          {
+            "from": "${workspaceFolder}",
+            "to": "${workspaceFolder}"
+          }
+        ]
+      },
+      {
+        "name": "Attach kube-apiserver (kind k8s-debug-control-plane)",
+        "type": "go",
+        "request": "attach",
+        "mode": "remote",
+        "debugAdapter": "dlv-dap",
+        "host": "127.0.0.1",
+        "port": 56269,
+        "showLog": true,
+        "trace": "verbose",
+        "substitutePath": [
+          {
+            "from": "${workspaceFolder}",
+            "to": "${workspaceFolder}"
+          }
+        ]
+      },
+      {
+        "name": "Attach kube-proxy (kind k8s-debug-worker)",
+        "type": "go",
+        "request": "attach",
+        "mode": "remote",
+        "debugAdapter": "dlv-dap",
+        "host": "127.0.0.1",
+        "port": 56270,
+        "showLog": true,
+        "trace": "verbose",
+        "substitutePath": [
+          {
+            "from": "${workspaceFolder}",
+            "to": "${workspaceFolder}"
+          }
+        ]
+      }
+    ]
+  }
+  
