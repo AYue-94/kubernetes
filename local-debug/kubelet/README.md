@@ -264,6 +264,8 @@ kind get kubeconfig --name k8s-debug > local-debug/k8s-debug.kubeconfig
 
 kubectl --context kind-k8s-debug run nginx --image=nginx --restart=Never \
   --overrides='{"spec":{"nodeName":"k8s-debug-worker"}}'
+
+kubectl --context kind-k8s-debug apply -f local-debug/nginx.yaml
 ```
 
 备注：debug **启动流程**时用 `./local-debug/kubelet/sync-kubelet-debug.sh --no-continue`，进程会停在入口等 IDE attach 后再跑；挂起期间节点可能 NotReady。默认带 `--continue`，适合 attach 后断业务路径。

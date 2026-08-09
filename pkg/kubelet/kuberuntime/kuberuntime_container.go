@@ -211,6 +211,8 @@ func (m *kubeGenericRuntimeManager) startContainer(ctx context.Context, podSandb
 		logger.Error(err, "Couldn't make a ref to pod", "pod", klog.KObj(pod), "containerName", container.Name)
 	}
 
+	// 1. 拉镜像
+	// Event=Pulled
 	imageRef, msg, err := m.imagePuller.EnsureImageExists(ctx, ref, pod, container.Image, pullSecrets, podSandboxConfig, podRuntimeHandler, container.ImagePullPolicy)
 	if err != nil {
 		s, _ := grpcstatus.FromError(err)
@@ -273,6 +275,13 @@ func (m *kubeGenericRuntimeManager) startContainer(ctx context.Context, podSandb
 		return s.Message(), ErrPreCreateHook
 	}
 
+	// CRI CreateContainer
+	// request := &runtimeapi.CreateContainerRequest{
+	// 	PodSandboxId:  podSandBoxID,
+	// 	Config:        config,
+	// 	SandboxConfig: sandboxConfig,
+	// }
+	// response: containerID string
 	containerID, err := m.runtimeService.CreateContainer(ctx, podSandboxID, containerConfig, podSandboxConfig)
 	if err != nil {
 		s, _ := grpcstatus.FromError(err)
@@ -285,15 +294,21 @@ func (m *kubeGenericRuntimeManager) startContainer(ctx context.Context, podSandb
 		m.recordContainerEvent(ctx, pod, container, containerID, v1.EventTypeWarning, events.FailedToStartContainer, "Internal PreStartContainer hook failed: %v", s.Message())
 		return s.Message(), ErrPreStartHook
 	}
+	// Event=Created, message=Container created
 	m.recordContainerEvent(ctx, pod, container, containerID, v1.EventTypeNormal, events.CreatedContainer, "Container created")
 
 	// Step 3: start the container.
+	// CRI StartContainer
+	// &runtimeapi.StartContainerRequest{
+	// 	ContainerId: containerID,
+	// }
 	err = m.runtimeService.StartContainer(ctx, containerID)
 	if err != nil {
 		s, _ := grpcstatus.FromError(err)
 		m.recordContainerEvent(ctx, pod, container, containerID, v1.EventTypeWarning, events.FailedToStartContainer, "Error: %v", s.Message())
 		return s.Message(), kubecontainer.ErrRunContainer
 	}
+	// Event=Started, message=Container started
 	m.recordContainerEvent(ctx, pod, container, containerID, v1.EventTypeNormal, events.StartedContainer, "Container started")
 
 	// Symlink container logs to the legacy container log location for cluster logging
@@ -321,8 +336,10 @@ func (m *kubeGenericRuntimeManager) startContainer(ctx context.Context, podSandb
 			Type: m.runtimeName,
 			ID:   containerID,
 		}
+		// 执行PostStart
 		msg, handlerErr := m.runner.Run(ctx, kubeContainerID, pod, container, container.Lifecycle.PostStart)
 		if handlerErr != nil {
+			// 执行失败，kill容器
 			logger.Error(handlerErr, "Failed to execute PostStartHook", "pod", klog.KObj(pod),
 				"podUID", pod.UID, "containerName", container.Name, "containerID", kubeContainerID.String())
 			// do not record the message in the event so that secrets won't leak from the server.

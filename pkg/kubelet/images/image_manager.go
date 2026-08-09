@@ -334,6 +334,7 @@ func (m *imageManager) pullImage(ctx context.Context, logPrefix string, objRef *
 	}
 
 	backOffKey := fmt.Sprintf("%s_%s", podUID, image)
+	// ImagePullBackOff 拉镜像退避
 	if m.backOff.IsInBackOffSinceUpdate(backOffKey, m.backOff.Clock.Now()) {
 		msg := fmt.Sprintf("Back-off pulling image %q", image)
 		m.logIt(objRef, v1.EventTypeNormal, events.BackOffPullImage, logPrefix, msg, klog.Info)
@@ -356,9 +357,15 @@ func (m *imageManager) pullImage(ctx context.Context, logPrefix string, objRef *
 	startTime := time.Now()
 
 	pullChan := make(chan pullResult)
+	// 拉镜像 serialImagePuller
+	// kubelet单例imagePuller，一个kubelet（节点）默认只能串行拉镜像
+	// CRI PullImage
+	// PullImageRequest{Image, Auth, SandboxConfig}
+	// PullImageResponse{ImageRef}
 	m.puller.pullImage(ctx, imgSpec, pullCredentials, pullChan, podSandboxConfig)
 	imagePullResult := <-pullChan
 	if imagePullResult.err != nil {
+		// 镜像拉取失败
 		m.logIt(objRef, v1.EventTypeWarning, events.FailedToPullImage, logPrefix, fmt.Sprintf("Failed to pull image %q: %v", image, imagePullResult.err), klog.Warning)
 		m.backOff.Next(backOffKey, m.backOff.Clock.Now())
 		msg, err := evalCRIPullErr(image, imagePullResult.err)

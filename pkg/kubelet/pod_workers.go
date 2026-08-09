@@ -94,6 +94,7 @@ type UpdatePodOptions struct {
 	MirrorPod *v1.Pod
 	// RunningPod is a runtime pod that is no longer present in config. Required
 	// if Pod is nil, ignored if Pod is set.
+	// housekeeping 扫到 runtime 有残留容器，但 apiserver/static pod 配置里已经没了，于是只带 RunningPod + SyncPodKill 去清掉
 	RunningPod *kubecontainer.Pod
 	// KillPodOptions is used to override the default termination behavior of the
 	// pod or to update the pod status after an operation is completed. Since a
@@ -753,6 +754,7 @@ func (p *podWorkers) UpdatePod(ctx context.Context, options UpdatePodOptions) {
 	// Handle when the pod is an orphan (no config) and we only have runtime status by running only
 	// the terminating part of the lifecycle. A running pod contains only a minimal set of information
 	// about the pod
+	// cri里有容器在运行，但是apiserver/static pod 配置里已经没了，于是只带 RunningPod + SyncPodKill 去清掉
 	var isRuntimePod bool
 	var uid types.UID
 	var name, ns string
@@ -783,6 +785,7 @@ func (p *podWorkers) UpdatePod(ctx context.Context, options UpdatePodOptions) {
 	now := p.clock.Now()
 	status, ok := p.podSyncStatuses[uid]
 	if !ok {
+		// 首次发现该pod，创建同步状态podSyncStatus
 		updateLogger.V(4).Info("Pod is being synced for the first time")
 		firstTime = true
 		status = &podSyncStatus{
@@ -861,23 +864,23 @@ func (p *podWorkers) UpdatePod(ctx context.Context, options UpdatePodOptions) {
 
 	// check for a transition to terminating
 	var becameTerminating bool
-	if !status.IsTerminationRequested() {
+	if !status.IsTerminationRequested() { // terminatingAt == 0
 		switch {
-		case isRuntimePod:
+		case isRuntimePod: // cri有，apiserver/static pod 配置里已经没了
 			updateLogger.V(4).Info("Pod is orphaned and must be torn down")
 			status.deleted = true
 			status.terminatingAt = now
 			becameTerminating = true
-		case pod.DeletionTimestamp != nil:
+		case pod.DeletionTimestamp != nil: // apiserver标记删除
 			updateLogger.V(4).Info("Pod is marked for graceful deletion, begin teardown")
 			status.deleted = true
 			status.terminatingAt = now
 			becameTerminating = true
-		case pod.Status.Phase == v1.PodFailed, pod.Status.Phase == v1.PodSucceeded:
+		case pod.Status.Phase == v1.PodFailed, pod.Status.Phase == v1.PodSucceeded: // 已经终态
 			updateLogger.V(4).Info("Pod is in a terminal phase (success/failed), begin teardown")
 			status.terminatingAt = now
 			becameTerminating = true
-		case options.UpdateType == kubetypes.SyncPodKill:
+		case options.UpdateType == kubetypes.SyncPodKill: // 收到 SyncPodKill 请求，如eviction
 			if options.KillPodOptions != nil && options.KillPodOptions.Evict {
 				updateLogger.V(4).Info("Pod is being evicted by the kubelet, begin teardown")
 				status.evicted = true
@@ -892,11 +895,11 @@ func (p *podWorkers) UpdatePod(ctx context.Context, options UpdatePodOptions) {
 	// once a pod is terminating, all updates are kills and the grace period can only decrease
 	var wasGracePeriodShortened bool
 	switch {
-	case status.IsTerminated():
+	case status.IsTerminated(): // terminatedAt != 0
 		// A terminated pod may still be waiting for cleanup - if we receive a runtime pod kill request
 		// due to housekeeping seeing an older cached version of the runtime pod simply ignore it until
 		// after the pod worker completes.
-		if isRuntimePod {
+		if isRuntimePod { // cri有，apiserver/static pod 配置里已经没了
 			updateLogger.V(3).Info("Pod is waiting for termination, ignoring runtime-only kill until after pod worker is fully terminated")
 			return
 		}
@@ -939,6 +942,7 @@ func (p *podWorkers) UpdatePod(ctx context.Context, options UpdatePodOptions) {
 	}
 
 	// start the pod worker goroutine if it doesn't exist
+	// 每个pod启动一个worker协程处理
 	podUpdates, exists := p.podUpdates[uid]
 	if !exists {
 		// buffer the channel to avoid blocking this method
@@ -976,12 +980,14 @@ func (p *podWorkers) UpdatePod(ctx context.Context, options UpdatePodOptions) {
 	}
 
 	// notify the pod worker there is a pending update
+	// 把Pod期望状态更新到pendingUpdate
 	status.pendingUpdate = &options
 	if utilfeature.DefaultFeatureGate.Enabled(features.InPlacePodVerticalScaling) {
 		status.pendingUpdate.Pod, _ = p.allocationManager.UpdatePodFromAllocation(options.Pod)
 	}
 	status.working = true
 	updateLogger.V(4).Info("Notifying pod of pending update", "workType", status.WorkType())
+	// 写入podUpdates channel，通知worker处理
 	select {
 	case podUpdates <- struct{}{}:
 	default:
@@ -1144,6 +1150,7 @@ func (p *podWorkers) startPodSync(parentCtx context.Context, podUID types.UID) (
 
 	// consume the pending update
 	update.WorkType = status.WorkType()
+	// 取出pendingUpdate
 	update.Options = *status.pendingUpdate
 	status.pendingUpdate = nil
 	select {
@@ -1231,6 +1238,7 @@ func podUIDAndRefForUpdate(update UpdatePodOptions) (types.UID, klog.ObjectRef) 
 func (p *podWorkers) podWorkerLoop(parentCtx context.Context, podUID types.UID, podUpdates <-chan struct{}) {
 	var lastSyncTime time.Time
 	for range podUpdates {
+		// 从pendingUpdate取出需要更新的pod状态 -> update.Options
 		ctx, update, canStart, canEverStart, ok := p.startPodSync(parentCtx, podUID)
 		// If we had no update waiting, it means someone initialized the channel without filling out pendingUpdate.
 		if !ok {
@@ -1271,6 +1279,8 @@ func (p *podWorkers) podWorkerLoop(parentCtx context.Context, podUID types.UID, 
 				//  Improving this latency also reduces the possibility that a terminated
 				//  container's status is garbage collected before we have a chance to update the
 				//  API server (thus losing the exit code).
+				// 容器运行时 pod实际状态 PLEG（Pod Lifecycle Event Generator）更新
+				// PLEG 负责观察容器运行时，生成 ContainerStarted / ContainerDied 等事件，并刷新 podCache，驱动 kubelet 做 pod sync。
 				status, err = p.podCache.GetNewerThan(update.Options.Pod.UID, lastSyncTime)
 
 				if err != nil {
@@ -1302,6 +1312,10 @@ func (p *podWorkers) podWorkerLoop(parentCtx context.Context, podUID types.UID, 
 				}
 
 			default:
+				// UpdateType = 更新类型 = SyncPodSync / SyncPodUpdate / SyncPodCreate / SyncPodKill
+				// update.Options.Pod = pod期望状态
+				// update.Options.MirrorPod = mirrorPod期望状态
+				// status = 容器运行时 pod实际状态 PLEG（Pod Lifecycle Event Generator）更新
 				isTerminal, postSync, err = p.podSyncer.SyncPod(ctx, update.Options.UpdateType, update.Options.Pod, update.Options.MirrorPod, status)
 			}
 
@@ -1354,6 +1368,7 @@ func (p *podWorkers) podWorkerLoop(parentCtx context.Context, podUID types.UID, 
 		}
 
 		// queue a retry if necessary, then put the next event in the channel if any
+		// 每次同步结束，重新入队，等待下次同步
 		p.completeWork(logger, podUID, phaseTransition, err)
 		if start := update.Options.StartTime; !start.IsZero() {
 			metrics.PodWorkerDuration.WithLabelValues(update.Options.UpdateType.String()).Observe(metrics.SinceInSeconds(start))
@@ -1509,6 +1524,7 @@ func (p *podWorkers) completeTerminated(logger klog.Logger, podUID types.UID) {
 // work.
 func (p *podWorkers) completeWork(logger klog.Logger, podUID types.UID, phaseTransition bool, syncErr error) {
 	// Requeue the last update if the last sync returned error.
+	// 每次同步结束，重新入队，等待下次同步
 	switch {
 	case phaseTransition:
 		p.workQueue.Enqueue(podUID, 0)
@@ -1538,6 +1554,7 @@ func (p *podWorkers) completeWork(logger klog.Logger, podUID types.UID, phaseTra
 	p.podLock.Lock()
 	defer p.podLock.Unlock()
 	if status, ok := p.podSyncStatuses[podUID]; ok {
+		// 有pendingUpdate，则继续外层循环处理
 		if status.pendingUpdate != nil {
 			select {
 			case p.podUpdates[podUID] <- struct{}{}:

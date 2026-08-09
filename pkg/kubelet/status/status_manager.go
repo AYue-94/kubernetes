@@ -285,6 +285,7 @@ func (m *manager) Start(ctx context.Context) {
 			select {
 			case <-m.podStatusChannel:
 				logger.V(4).Info("Syncing updated statuses")
+				// 每轮pod同步，这里收到podStatusChannel通知，将pod状态写回apiserver
 				m.syncBatch(ctx, false)
 			case <-syncTicker:
 				logger.V(4).Info("Syncing all statuses")
@@ -990,8 +991,10 @@ func (m *manager) updateStatusInternal(logger klog.Logger, pod *v1.Pod, status v
 		newStatus.at = cachedStatus.at
 	}
 
+	// 更新podStatuses缓存
 	m.podStatuses[pod.UID] = newStatus
 
+	// 写入podStatusChannel，通知syncBatch处理
 	select {
 	case m.podStatusChannel <- struct{}{}:
 	default:

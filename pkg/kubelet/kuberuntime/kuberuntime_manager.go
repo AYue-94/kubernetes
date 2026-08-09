@@ -1449,7 +1449,9 @@ func (m *kubeGenericRuntimeManager) computePodLevelResourcesResizeAction(ctx con
 //  9. Create normal containers.
 func (m *kubeGenericRuntimeManager) SyncPod(ctx context.Context, pod *v1.Pod, podStatus *kubecontainer.PodStatus, pullSecrets []v1.Secret, backOff *flowcontrol.Backoff, restartAllContainers bool) (result kubecontainer.PodSyncResult) {
 	logger := klog.FromContext(ctx)
-	// Step 1: Compute sandbox and container changes.
+
+	// 步骤1：对比期望 Spec 与当前 runtime 状态，计算本轮要做的变更
+	//（是否重建 sandbox、杀哪些容器、启哪些 init/业务/临时容器、是否原地改资源等）
 	podContainerChanges := m.computePodActions(ctx, pod, podStatus, restartAllContainers)
 	logger.V(3).Info("computePodActions got for pod", "podActions", podContainerChanges, "pod", klog.KObj(pod))
 	if podContainerChanges.CreateSandbox {
@@ -1464,7 +1466,7 @@ func (m *kubeGenericRuntimeManager) SyncPod(ctx context.Context, pod *v1.Pod, po
 		}
 	}
 
-	// Step 2: Kill the pod if the sandbox has changed.
+	// 步骤2：若需要 KillPod（sandbox 变化或全部容器已死），整 pod 杀掉
 	if podContainerChanges.KillPod {
 		if podContainerChanges.CreateSandbox {
 			logger.V(4).Info("Stopping PodSandbox for pod, will start new one", "pod", klog.KObj(pod))
@@ -1479,11 +1481,12 @@ func (m *kubeGenericRuntimeManager) SyncPod(ctx context.Context, pod *v1.Pod, po
 			return
 		}
 
+		// 即将重建 sandbox 时，顺带清掉旧的 init 容器残留
 		if podContainerChanges.CreateSandbox {
 			m.purgeInitContainers(ctx, pod, podStatus)
 		}
 	} else {
-		// Step 3: kill any running containers in this pod which are not to keep.
+		// 步骤3：不整 pod 杀时，只杀掉不应继续运行的容器；可选地 reset 容器以便原地重启
 		for containerID, containerInfo := range podContainerChanges.ContainersToKill {
 			logger.V(3).Info("Killing unwanted container for pod", "containerName", containerInfo.name, "containerID", containerID, "pod", klog.KObj(pod))
 			killContainerResult := kubecontainer.NewSyncResult(kubecontainer.KillContainer, containerInfo.name)
@@ -1495,7 +1498,7 @@ func (m *kubeGenericRuntimeManager) SyncPod(ctx context.Context, pod *v1.Pod, po
 			}
 		}
 
-		// Removes the containers if they are marked for removal (for in-place restart)
+		// RestartAllContainersOnContainerExits：重启前先 kill/remove 需要 reset 的容器
 		if utilfeature.DefaultFeatureGate.Enabled(features.RestartAllContainersOnContainerExits) {
 			for _, containerInfo := range podContainerChanges.ContainersToReset {
 				cName := containerInfo.container.Name
@@ -1522,27 +1525,17 @@ func (m *kubeGenericRuntimeManager) SyncPod(ctx context.Context, pod *v1.Pod, po
 		}
 	}
 
-	// Keep terminated init containers fairly aggressively controlled
-	// This is an optimization because container removals are typically handled
-	// by container garbage collector.
+	// 启动前尽量修剪已终止的 init 容器（优化，真正回收仍多由 GC 处理）
 	m.pruneInitContainersBeforeStart(ctx, pod, podStatus)
 
-	// We pass the value of the PRIMARY podIP and list of podIPs down to
-	// generatePodSandboxConfig and generateContainerConfig, which in turn
-	// passes it to various other functions, in order to facilitate functionality
-	// that requires this value (hosts file and downward API) and avoid races determining
-	// the pod IP in cases where a container requires restart but the
-	// podIP isn't in the status manager yet. The list of podIPs is used to
-	// generate the hosts file.
-	//
-	// We default to the IPs in the passed-in pod status, and overwrite them if the
-	// sandbox needs to be (re)started.
+	// 后续建 sandbox/容器需要 PodIP（hosts、downward API 等）；默认用入参 status 里的 IP，
+	// 若本轮重建了 sandbox，下面会覆盖为新 sandbox 的 IP。
 	var podIPs []string
 	if podStatus != nil {
 		podIPs = podStatus.IPs
 	}
 
-	// Step 4: Create a sandbox for the pod if necessary.
+	// 步骤4：需要时创建 PodSandbox（含网络命名空间等）
 	podSandboxID := podContainerChanges.SandboxID
 	if podContainerChanges.CreateSandbox {
 		var msg string
@@ -1596,6 +1589,11 @@ func (m *kubeGenericRuntimeManager) SyncPod(ctx context.Context, pod *v1.Pod, po
 			}
 		}
 
+		// cri: RunPodSandbox
+		// input:
+		// - runtimeapi.PodSandboxConfig
+		// - runtimeHandler string (pod.Spec.RuntimeClassName)
+		// output: podSandboxID string
 		podSandboxID, msg, err = m.createPodSandbox(ctx, pod, podContainerChanges.Attempt)
 		if err != nil {
 			// createPodSandbox can return an error from CNI, CSI,
@@ -1621,6 +1619,9 @@ func (m *kubeGenericRuntimeManager) SyncPod(ctx context.Context, pod *v1.Pod, po
 		}
 		logger.V(4).Info("Created PodSandbox for pod", "podSandboxID", podSandboxID, "pod", klog.KObj(pod))
 
+		// cri: PodSandboxStatus
+		// input: podSandboxID string
+		// output: *runtimeapi.PodSandboxStatusResponse
 		resp, err := m.runtimeService.PodSandboxStatus(ctx, podSandboxID, false)
 		if err != nil {
 			ref, referr := ref.GetReference(legacyscheme.Scheme, pod)
@@ -1640,15 +1641,13 @@ func (m *kubeGenericRuntimeManager) SyncPod(ctx context.Context, pod *v1.Pod, po
 		// If we ever allow updating a pod from non-host-network to
 		// host-network, we may use a stale IP.
 		if !kubecontainer.IsHostNetworkPod(pod) {
-			// Overwrite the podIPs passed in the pod status, since we just started the pod sandbox.
+			// 刚建好 sandbox，用新网络状态覆盖 PodIP
 			podIPs = m.determinePodSandboxIPs(ctx, pod.Namespace, pod.Name, resp.GetStatus())
 			logger.V(4).Info("Determined the ip for pod after sandbox changed", "IPs", podIPs, "pod", klog.KObj(pod))
 		}
 
-		// Step 5: invoke the sandbox ready callback before image pulling .
-		// At this point, dynamic resources are prepared (at PrepareDynamicResources() call above)
-		// and volumes are already mounted (at the kubelet SyncPod() level), so,
-		// all requirements (sandbox, networking, volumes) are met to set `PodReadyToStartContainers=True` condition.
+		// 步骤5：sandbox/网络已就绪（volume 在上层 kubelet.SyncPod 已挂好），通知 kubelet
+		// 设置 PodReadyToStartContainers=True（statusManager 本地更新 + 异步 patch apiserver）
 		logger.V(4).Info("Pod sandbox and network ready, invoking callback", "pod", klog.KObj(pod), "podIPs", podIPs)
 		if err := m.runtimeHelper.OnPodSandboxReady(ctx, pod); err != nil {
 			// log the error but continue the pod creation process, to retain the existing behaviour
@@ -1656,15 +1655,13 @@ func (m *kubeGenericRuntimeManager) SyncPod(ctx context.Context, pod *v1.Pod, po
 		}
 	}
 
-	// the start containers routines depend on pod ip(as in primary pod ip)
-	// instead of trying to figure out if we have 0 < len(podIPs)
-	// everytime, we short circuit it here
+	// 取主 IP，供后续启动容器配置使用
 	podIP := ""
 	if len(podIPs) != 0 {
 		podIP = podIPs[0]
 	}
 
-	// Get podSandboxConfig for containers to start.
+	// 生成 sandbox 配置，并准备 image volume（供各类容器启动复用）
 	podSandboxConfig, err := m.generatePodSandboxConfig(ctx, pod, podContainerChanges.Attempt)
 	if err != nil {
 		logger.Error(err, "GeneratePodSandboxConfig for pod failed", "pod", klog.KObj(pod))
@@ -1679,15 +1676,13 @@ func (m *kubeGenericRuntimeManager) SyncPod(ctx context.Context, pod *v1.Pod, po
 		return
 	}
 
-	// Helper containing boilerplate common to starting all types of containers.
-	// typeName is a description used to describe this type of container in log messages,
-	// currently: "container", "init container" or "ephemeral container"
-	// metricLabel is the label used to describe this type of container in monitoring metrics.
-	// currently: "container", "init_container" or "ephemeral_container"
+	// 启动容器的公共闭包：backoff → 处理 image volume → startContainer（含拉镜像/创建/启动）
+	// typeName/metricLabel 区分 ephemeral / init / 普通容器
 	start := func(ctx context.Context, typeName, metricLabel string, spec *startSpec) error {
 		startContainerResult := kubecontainer.NewSyncResult(kubecontainer.StartContainer, spec.container.Name)
 		result.AddSyncResult(startContainerResult)
 
+		// 启动容器前的 CrashLoopBackOff 检查：刚失败退出的容器不要立刻重启，按指数退避等一段时间
 		isInBackOff, msg, err := m.doBackOff(ctx, pod, spec.container, podStatus, backOff)
 		if isInBackOff {
 			startContainerResult.Fail(err, msg)
@@ -1708,6 +1703,7 @@ func (m *kubeGenericRuntimeManager) SyncPod(ctx context.Context, pod *v1.Pod, po
 		}
 
 		// NOTE (aramase) podIPs are populated for single stack and dual stack clusters. Send only podIPs.
+		// 拉镜像，CRI启动容器
 		msg, err = m.startContainer(ctx, podSandboxID, podSandboxConfig, spec, pod, podStatus, pullSecrets, podIP, podIPs, imageVolumes)
 		incrementImageVolumeMetrics(err, msg, spec.container, imageVolumes)
 		if err != nil {
@@ -1740,15 +1736,13 @@ func (m *kubeGenericRuntimeManager) SyncPod(ctx context.Context, pod *v1.Pod, po
 		return nil
 	}
 
-	// Step 6: start ephemeral containers
-	// These are started "prior" to init containers to allow running ephemeral containers even when there
-	// are errors starting an init container. In practice init containers will start first since ephemeral
-	// containers cannot be specified on pod creation.
+	// 步骤6：启动 ephemeral 容器（逻辑上先于 init，以便 init 失败时仍可 debug；
+	// 实际创建时 ephemeral 通常后加，init 往往会先跑起来）
 	for _, idx := range podContainerChanges.EphemeralContainersToStart {
 		start(ctx, "ephemeral container", metrics.EphemeralContainer, ephemeralContainerStartSpec(&pod.Spec.EphemeralContainers[idx]))
 	}
 
-	// Step 7: start init containers.
+	// 步骤7：按序启动 init 容器；普通 init 失败则中止本轮，sidecar(init) 失败可跳过继续
 	for _, idx := range podContainerChanges.InitContainersToStart {
 		container := &pod.Spec.InitContainers[idx]
 		// Start the next init container.
@@ -1780,14 +1774,14 @@ func (m *kubeGenericRuntimeManager) SyncPod(ctx context.Context, pod *v1.Pod, po
 		}
 	}
 
-	// Step 8: For containers in podContainerChanges.ContainersToUpdate[CPU,Memory] list, invoke UpdateContainerResources
+	// 步骤8：原地垂直扩缩（若允许）：UpdateContainerResources / 更新 pod 级资源
 	if resizable, _, _ := allocation.IsInPlacePodVerticalScalingAllowed(pod); resizable {
 		if len(podContainerChanges.ContainersToUpdate) > 0 || podContainerChanges.UpdatePodResources || podContainerChanges.UpdatePodLevelResources {
 			result.AddSyncResult(m.doPodResizeAction(ctx, pod, podStatus, podContainerChanges))
 		}
 	}
 
-	// Step 9: start containers in podContainerChanges.ContainersToStart.
+	// 步骤9：启动本轮需要启动的普通业务容器
 	for _, idx := range podContainerChanges.ContainersToStart {
 		start(ctx, "container", metrics.Container, containerStartSpec(&pod.Spec.Containers[idx]))
 	}

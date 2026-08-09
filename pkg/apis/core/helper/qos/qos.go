@@ -150,7 +150,8 @@ func ComputePodQOS(pod *core.Pod) core.PodQOSClass {
 			}
 		}
 	}
-
+	// 没resources BestEffort
+	// /sys/fs/cgroup/kubelet.slice/kubelet-kubepods.slice/kubelet-kubepods-besteffort.slice/kubelet-kubepods-besteffort-pod7eb9afa8_b1f4_479a_bbd1_fd4747f91c28.slice
 	if len(requests) == 0 && len(limits) == 0 {
 		return core.PodQOSBestEffort
 	}
@@ -163,9 +164,12 @@ func ComputePodQOS(pod *core.Pod) core.PodQOSClass {
 			}
 		}
 	}
+	// resources = limits Guaranteed
+	// /sys/fs/cgroup/kubelet.slice/kubelet-kubepods.slice/kubelet-kubepods-pod3196cf0e_8f51_4903_8107_52aff2570d9f.slice
 	if isGuaranteed &&
 		len(requests) == len(limits) {
 		return core.PodQOSGuaranteed
 	}
+	// /sys/fs/cgroup/kubelet.slice/kubelet-kubepods.slice/kubelet-kubepods-burstable.slice
 	return core.PodQOSBurstable
 }

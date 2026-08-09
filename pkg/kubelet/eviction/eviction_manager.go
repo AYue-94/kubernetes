@@ -150,11 +150,13 @@ func (m *managerImpl) Admit(attrs *lifecycle.PodAdmitAttributes) lifecycle.PodAd
 	ctx := context.Background()
 	logger := klog.FromContext(ctx)
 
+	// 没有 pressure（nodeConditions 为空）→ 直接放行。
 	if len(m.nodeConditions) == 0 {
 		return lifecycle.PodAdmitResult{Admit: true}
 	}
 	// Admit Critical pods even under resource pressure since they are required for system stability.
 	// https://github.com/kubernetes/kubernetes/issues/40573 has more details.
+	// Critical Pod（static/mirror，或 priority ≥ system-cluster-critical）→ 即使有压力也放行，保证系统组件还能起来。
 	if kubelettypes.IsCriticalPod(attrs.Pod) {
 		return lifecycle.PodAdmitResult{Admit: true}
 	}
@@ -162,6 +164,9 @@ func (m *managerImpl) Admit(attrs *lifecycle.PodAdmitAttributes) lifecycle.PodAd
 	// Conditions other than memory pressure reject all pods
 	nodeOnlyHasMemoryPressureCondition := hasNodeCondition(m.nodeConditions, v1.NodeMemoryPressure) && len(m.nodeConditions) == 1
 	if nodeOnlyHasMemoryPressureCondition {
+		// 只有 MemoryPressure（没有 Disk/PID 等其它压力）时放宽：
+		// Burstable / Guaranteed → 放行（它们有 request，相对可控）
+		// BestEffort → 只有容忍了 memory.pressure:NoSchedule 才放行；否则拒绝（BestEffort 最容易加重内存压力）
 		notBestEffort := v1.PodQOSBestEffort != v1qos.GetPodQOS(attrs.Pod)
 		if notBestEffort {
 			return lifecycle.PodAdmitResult{Admit: true}
@@ -177,6 +182,8 @@ func (m *managerImpl) Admit(attrs *lifecycle.PodAdmitAttributes) lifecycle.PodAd
 		}
 	}
 
+	// 其它情况（有 DiskPressure、PIDPressure，或 MemoryPressure 叠了别的压力，或 BestEffort 不容忍）
+	// 拒绝，reason 一般是 Evicted，message 里带当前 node conditions
 	return lifecycle.PodAdmitResult{
 		Admit:   false,
 		Reason:  Reason,
