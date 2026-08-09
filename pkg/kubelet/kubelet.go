@@ -2276,6 +2276,8 @@ func (kl *Kubelet) SyncPod(ctx context.Context, updateType kubetypes.SyncPodType
 	}
 
 	err = result.Error()
+	// Pod 创建、重启、改镜像等导致容器变更且成功，执行RequestPodRelist
+	// runtime 刚改完容器后，不必干等全局 PLEG 的 1s Relist，立刻对该 pod 做一次 on-demand relist，更快刷新 PLEG 缓存和事件。
 	if len(result.SyncResults) > 0 && err == nil {
 		postSync = func() {
 			kl.RequestPodRelist(pod.UID)

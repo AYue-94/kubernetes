@@ -202,7 +202,7 @@ func (g *GenericPLEG) workerLoopIteration() bool {
 	default:
 	}
 
-	// Second priority: global Relist
+	// Second priority: global Relist --- genericPlegRelistPeriod    = time.Second * 1
 	select {
 	case <-g.globalRelistTimer.C():
 		g.Relist()
