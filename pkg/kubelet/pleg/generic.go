@@ -307,6 +307,7 @@ func (g *GenericPLEG) Relist() {
 	}()
 
 	// Get all the pods.
+	// CRI ListPodSandbox+ListContainers
 	podList, err := g.runtime.GetPods(ctx, true)
 	if err != nil {
 		g.logger.Error(err, "GenericPLEG: Unable to retrieve pods")
@@ -340,6 +341,9 @@ func (g *GenericPLEG) reconcilePodRecord(ctx context.Context, pid types.UID) {
 	// Get all containers in the old and the new pod.
 	allContainers := getContainersFromPods(oldPod, pod)
 	var events []*PodLifecycleEvent
+	// 对比容器在新老pod中的状态，生成事件
+	// 变成 Running → ContainerStarted
+	// 变成 Exited → ContainerDied
 	for _, container := range allContainers {
 		containerEvents := computeEvents(g.logger, oldPod, pod, &container.ID)
 		events = append(events, containerEvents...)
@@ -361,6 +365,8 @@ func (g *GenericPLEG) reconcilePodRecord(ctx context.Context, pid types.UID) {
 	// inspecting the pod and getting the PodStatus to update the cache
 	// serially may take a while. We should be aware of this and
 	// parallelize if needed.
+	// 循环sandbox，调用CRI PodSandboxStatus，同时返回sandbox和containers的状态
+	// 更新cache
 	status, updated, err := g.updateCache(ctx, pod, pid)
 	if err != nil {
 		// Rely on updateCache calling GetPodStatus to log the actual error.
@@ -387,6 +393,7 @@ func (g *GenericPLEG) reconcilePodRecord(ctx context.Context, pid types.UID) {
 	// Map from containerId to exit code; used as a temporary cache for lookup
 	containerExitCode := make(map[string]int)
 
+	// 循环events，通知kubelet.syncLoopIteration处理
 	for i := range events {
 		// Filter out events that are not reliable and no other components use yet.
 		if events[i].Type == ContainerChanged {

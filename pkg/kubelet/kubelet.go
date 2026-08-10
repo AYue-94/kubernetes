@@ -2757,8 +2757,10 @@ func (kl *Kubelet) syncLoopIteration(ctx context.Context, configCh <-chan kubety
 				kl.cleanUpContainersInPod(ctx, e.ID, containerID)
 			}
 		}
-	case <-syncCh:
+	case <-syncCh: // syncCh=1秒定时器
 		// Sync pods waiting for sync
+		// 检查workQueue中是否有pod需要同步
+		// 失败的pod or 成功的也会进入workQueue（1分钟后重试）
 		podsToSync := kl.getPodsToSync()
 		if len(podsToSync) == 0 {
 			break
@@ -2787,7 +2789,7 @@ func (kl *Kubelet) syncLoopIteration(ctx context.Context, configCh <-chan kubety
 			status = "started"
 		}
 		handleProbeSync(ctx, kl, update, handler, "startup", status)
-	case update := <-kl.containerManager.Updates():
+	case update := <-kl.containerManager.Updates(): // DRA
 		pods := []*v1.Pod{}
 		for _, p := range update.PodUIDs {
 			if pod, ok := kl.podManager.GetPodByUID(types.UID(p)); ok {

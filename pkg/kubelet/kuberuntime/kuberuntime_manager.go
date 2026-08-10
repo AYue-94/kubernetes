@@ -455,6 +455,7 @@ func (m *kubeGenericRuntimeManager) GetPod(ctx context.Context, podUID kubetypes
 // exited and dead containers (used for garbage collection).
 func (m *kubeGenericRuntimeManager) GetPods(ctx context.Context, all bool) ([]*kubecontainer.Pod, error) {
 	logger := klog.FromContext(ctx)
+	// ListPodSandbox+ListContainers
 	pods, err := m.getPods(ctx, listOptions{onlyRunningReady: !all})
 	if err != nil {
 		return nil, err
@@ -482,6 +483,7 @@ func (m *kubeGenericRuntimeManager) getPods(ctx context.Context, opts listOption
 	logger := klog.FromContext(ctx)
 	pods := make(map[kubetypes.UID]*kubecontainer.Pod)
 	timestamp := time.Now()
+	// ListPodSandbox
 	sandboxes, err := m.getSandboxes(ctx, opts)
 	if err != nil {
 		return nil, err
@@ -513,6 +515,7 @@ func (m *kubeGenericRuntimeManager) getPods(ctx context.Context, opts listOption
 		p.CreatedAt = uint64(s.GetCreatedAt())
 	}
 
+	// ListContainers
 	containers, err := m.getContainers(ctx, opts)
 	if err != nil {
 		return nil, err
@@ -2026,6 +2029,8 @@ func (m *kubeGenericRuntimeManager) GetPodStatus(ctx context.Context, pod *kubec
 	podIPs := []string{}
 	var activePodSandboxID string
 	for idx, podSandboxID := range podSandboxIDs {
+		// CRI PodSandboxStatus
+		// 同时返回sandbox和containers的状态
 		resp, err := m.runtimeService.PodSandboxStatus(ctx, podSandboxID, false)
 		// Between List (ListPodSandbox) and check (PodSandboxStatus) another thread might remove a container, and that is normal.
 		// The previous call (getSandboxIDByPodUID) never fails due to a pod sandbox not existing.

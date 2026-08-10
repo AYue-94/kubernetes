@@ -1528,7 +1528,7 @@ func (p *podWorkers) completeWork(logger klog.Logger, podUID types.UID, phaseTra
 	switch {
 	case phaseTransition:
 		p.workQueue.Enqueue(podUID, 0)
-	case syncErr == nil:
+	case syncErr == nil: // 无异常 resyncInterval=1分钟 重新进SyncLoop
 		// No error; requeue at the regular resync interval.
 		p.workQueue.Enqueue(podUID, wait.Jitter(p.resyncInterval, workerResyncIntervalJitterFactor))
 	case strings.Contains(syncErr.Error(), NetworkNotReadyErrorMsg):
