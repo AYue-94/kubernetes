@@ -2706,7 +2706,7 @@ func (kl *Kubelet) syncLoopIteration(ctx context.Context, configCh <-chan kubety
 	syncCh <-chan time.Time, housekeepingCh <-chan time.Time, plegCh <-chan *pleg.PodLifecycleEvent) bool {
 	logger := klog.FromContext(ctx)
 	select {
-	case u, open := <-configCh:
+	case u, open := <-configCh: // 配置变化 静态pod、apiserver
 		// Update from a config source; dispatch it to the right handler
 		// callback.
 		if !open {
@@ -2740,7 +2740,7 @@ func (kl *Kubelet) syncLoopIteration(ctx context.Context, configCh <-chan kubety
 		}
 
 		kl.sourcesReady.AddSource(u.Source)
-	case e := <-plegCh:
+	case e := <-plegCh: // pleg
 		if isSyncPodWorthy(e) {
 			// PLEG event for a pod; sync it.
 			if pod, ok := kl.podManager.GetPodByUID(e.ID); ok {

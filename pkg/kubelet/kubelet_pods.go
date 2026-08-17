@@ -1201,6 +1201,7 @@ func (kl *Kubelet) removeOrphanedPodStatuses(logger klog.Logger, pods []*v1.Pod,
 // updates are delivered to the pod workers while this method is running.
 func (kl *Kubelet) HandlePodCleanups(ctx context.Context) error {
 	logger := klog.FromContext(ctx)
+	// 1. 先快照 cgroup 中的 Pod，避免随后查 podManager 时误把新加的 Pod 当成残留
 	// The kubelet lacks checkpointing, so we need to introspect the set of pods
 	// in the cgroup tree prior to inspecting the set of pods in our pod manager.
 	// this ensures our view of the cgroup tree does not mistakenly observe pods
@@ -1217,6 +1218,7 @@ func (kl *Kubelet) HandlePodCleanups(ctx context.Context) error {
 		}
 	}
 
+	// 2. 从配置源取期望 Pod / mirror Pod / 孤立 mirror Pod
 	allPods, mirrorPods, orphanedMirrorPodFullnames := kl.podManager.GetPodsAndMirrorPods()
 
 	// Pod phase progresses monotonically. Once a pod has reached a final state,
@@ -1230,6 +1232,7 @@ func (kl *Kubelet) HandlePodCleanups(ctx context.Context) error {
 	//      though the pod was not considered terminated by the apiserver).
 	// These two conditions could be alleviated by checkpointing kubelet.
 
+	// 3. 裁剪 pod workers：终止配置源中已不存在的 terminated Pod 的 worker
 	// Stop the workers for terminated pods not in the config source
 	logger.V(3).Info("Clean up pod workers for terminated pods")
 	workingPods := kl.podWorkers.SyncKnownPods(logger, allPods)
@@ -1243,6 +1246,7 @@ func (kl *Kubelet) HandlePodCleanups(ctx context.Context) error {
 		allPodsByUID.Insert(pod.UID)
 	}
 
+	// 4. 根据 worker 状态划分 running / possiblyRunning，供后续清理与防误删 cgroup
 	// Identify the set of pods that have workers, which should be all pods
 	// from config that are not terminated, as well as any terminating pods
 	// that have already been removed from config. Pods that are terminating
@@ -1267,6 +1271,7 @@ func (kl *Kubelet) HandlePodCleanups(ctx context.Context) error {
 		}
 	}
 
+	// 5. 刷新 runtime 缓存，拿到当前运行中的 Pod（用于孤儿容器/目录对账）
 	// Retrieve the list of running containers from the runtime to perform cleanup.
 	// We need the latest state to avoid delaying restarts of static pods that reuse
 	// a UID.
@@ -1280,21 +1285,25 @@ func (kl *Kubelet) HandlePodCleanups(ctx context.Context) error {
 		return err
 	}
 
+	// 6. 清理已不再运行的 Pod 的 probe
 	// Stop probing pods that are not running
 	logger.V(3).Info("Clean up probes for terminated pods")
 	kl.probeManager.CleanupPods(possiblyRunningPods)
 
+	// 7. 清理孤立的 pod status 与 resource allocation
 	// Remove orphaned pod statuses not in the total list of known config pods
 	logger.V(3).Info("Clean up orphaned pod statuses")
 	kl.removeOrphanedPodStatuses(logger, allPods, mirrorPods)
 	kl.allocationManager.RemoveOrphanedPods(allPodsByUID)
 
+	// 8. 清理孤立的 user namespace 分配
 	// Remove orphaned pod user namespace allocations (if any).
 	logger.V(3).Info("Clean up orphaned pod user namespace allocations")
 	if err = kl.usernsManager.CleanupOrphanedPodUsernsAllocations(ctx, allPods, runningRuntimePods); err != nil {
 		logger.Error(err, "Failed cleaning up orphaned pod user namespaces allocations")
 	}
 
+	// 9. 清理无容器残留的孤立 Pod 目录（仍保留已终止但未删除 Pod 的卷）
 	// Remove orphaned volumes from pods that are known not to have any
 	// containers. Note that we pass all pods (including terminated pods) to
 	// the function, so that we don't remove volumes associated with terminated
@@ -1311,6 +1320,7 @@ func (kl *Kubelet) HandlePodCleanups(ctx context.Context) error {
 		logger.Error(err, "Failed cleaning up orphaned pod directories")
 	}
 
+	// 10. 删除孤立的 mirror Pod
 	// Remove any orphaned mirror pods (mirror pods are tracked by name via the
 	// pod worker)
 	logger.V(3).Info("Clean up orphaned mirror pods")
@@ -1325,6 +1335,7 @@ func (kl *Kubelet) HandlePodCleanups(ctx context.Context) error {
 		}
 	}
 
+	// 11. 统计 desired/active/mirror Pod 指标
 	// After pruning pod workers for terminated pods get the list of active pods for
 	// metrics and to determine restarts.
 	activePods := kl.filterOutInactivePods(allPods)
@@ -1336,6 +1347,7 @@ func (kl *Kubelet) HandlePodCleanups(ctx context.Context) error {
 	metrics.ActivePodCount.WithLabelValues("true").Set(float64(len(activeStaticPods)))
 	metrics.MirrorPodCount.Set(float64(len(mirrorPods)))
 
+	// 12. 期望存在但 worker 不知晓的 Pod（常见于 static pod UID 复用）→ SyncPodCreate 重启
 	// At this point, the pod worker is aware of which pods are not desired (SyncKnownPods).
 	// We now look through the set of active pods for those that the pod worker is not aware of
 	// and deliver an update. The most common reason a pod is not known is because the pod was
@@ -1377,6 +1389,7 @@ func (kl *Kubelet) HandlePodCleanups(ctx context.Context) error {
 	metrics.RestartedPodTotal.WithLabelValues("true").Add(float64(restartCountStatic))
 	metrics.RestartedPodTotal.WithLabelValues("").Add(float64(restartCount))
 
+	// 13. 对已终态、无运行容器且 worker 不知晓的 Pod 下发 SyncPodKill，推动强制删除
 	// Complete termination of deleted pods that are not runtime pods (don't have
 	// running containers), are terminal, and are not known to pod workers.
 	// An example is pods rejected during kubelet admission that have never
@@ -1392,6 +1405,7 @@ func (kl *Kubelet) HandlePodCleanups(ctx context.Context) error {
 		})
 	}
 
+	// 14. 杀掉 runtime 里存在但 worker 不知晓的孤儿 Pod（异步，下次 housekeeping 再收尾）
 	// Finally, terminate any pods that are observed in the runtime but not present in the list of
 	// known running pods from config. If we do terminate running runtime pods that will happen
 	// asynchronously in the background and those will be processed in the next invocation of
@@ -1422,6 +1436,7 @@ func (kl *Kubelet) HandlePodCleanups(ctx context.Context) error {
 	}
 	metrics.OrphanedRuntimePodTotal.Add(float64(orphanCount))
 
+	// 15. 汇总 workingPods 状态到指标
 	// Now that we have recorded any terminating pods, and added new pods that should be running,
 	// record a summary here. Not all possible combinations of PodWorkerSync values are valid.
 	counts := make(map[PodWorkerSync]int)
@@ -1451,6 +1466,7 @@ func (kl *Kubelet) HandlePodCleanups(ctx context.Context) error {
 		logger.V(3).Info("Programmer error, did not report a kubelet_working_pods metric for a value returned by SyncKnownPods", "counts", counts)
 	}
 
+	// 16. 清理确定已不再运行的孤立 Pod cgroup
 	// Remove any cgroups in the hierarchy for pods that are definitely no longer
 	// running (not in the container runtime).
 	if kl.cgroupsPerQOS {
@@ -1459,6 +1475,7 @@ func (kl *Kubelet) HandlePodCleanups(ctx context.Context) error {
 		kl.cleanupOrphanedPodCgroups(logger, pcm, cgroupPods, possiblyRunningPods)
 	}
 
+	// 17. 回收 crashLoopBackOff 过期条目
 	// Cleanup any backoff entries.
 	kl.crashLoopBackOff.GC()
 	return nil
